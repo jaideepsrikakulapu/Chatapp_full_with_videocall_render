@@ -1,178 +1,225 @@
-import React, { useEffect, useRef, useState } from "react";
+// src/components/VideoCall.jsx
+import React, { useEffect, useRef, useState, useMemo } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import io from "socket.io-client";
+import { io } from "socket.io-client";
+import "./videoCall.css";
 
 const SERVER_URL = "http://localhost:5000";
+const ICE_SERVERS = [{ urls: ["stun:stun1.l.google.com:19302", "stun:stun2.l.google.com:19302"] }];
 const reactionsList = ["👍", "❤️", "😂", "😮", "😢", "👏"];
 
-const VideoCall = () => {
-  const { roomId } = useParams();
+const VideoCall = (props) => {
+  // Accept roomId via props or route (/call/:roomId)
+  const params = useParams();
+  const roomId = props.roomId || params.roomId;
+
   const navigate = useNavigate();
 
-  const localVideoRef = useRef(null);
+  // Sockets & WebRTC
   const socketRef = useRef(null);
-  const peerConnections = useRef({});
+  const peerConnections = useRef({}); // { [peerId]: RTCPeerConnection }
   const localStreamRef = useRef(null);
   const screenStreamRef = useRef(null);
 
-  const [remoteStreams, setRemoteStreams] = useState({});
+  // UI / State
+  const localVideoRef = useRef(null);
+  const [remoteStreams, setRemoteStreams] = useState({}); // { [peerId]: MediaStream }
   const [micOn, setMicOn] = useState(true);
   const [cameraOn, setCameraOn] = useState(true);
-  const [reactions, setReactions] = useState([]);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
-
+  const [reactions, setReactions] = useState([]);
   const reactionIdCounter = useRef(0);
 
+  // --- Lifecycle: join/leave room ---
   useEffect(() => {
-    socketRef.current = io(SERVER_URL);
-    socketRef.current.emit("join-call", { roomId });
+    if (!roomId) {
+      alert("No roomId provided.");
+      navigate("/");
+      return;
+    }
 
-    socketRef.current.on("all-users", (users) => {
-      users.forEach((userId) => {
-        if (userId !== socketRef.current.id) {
-          createPeerConnection(userId, true);
-        }
-      });
-    });
+    let mounted = true;
 
-    socketRef.current.on("user-joined", (userId) => {
-      if (userId !== socketRef.current.id) {
-        createPeerConnection(userId, false);
-      }
-    });
-
-    socketRef.current.on("user-left", (userId) => {
-      if (peerConnections.current[userId]) {
-        peerConnections.current[userId].close();
-        delete peerConnections.current[userId];
-      }
-      setRemoteStreams((prev) => {
-        const copy = { ...prev };
-        delete copy[userId];
-        return copy;
-      });
-    });
-
-    socketRef.current.on("webrtc-offer", async ({ from, offer }) => {
-      if (!peerConnections.current[from]) {
-        await createPeerConnection(from, false);
-      }
-      const pc = peerConnections.current[from];
+    (async () => {
+      // 1) Capture local media before joining signaling room
       try {
-        await pc.setRemoteDescription(new RTCSessionDescription(offer));
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        socketRef.current.emit("webrtc-answer", { to: from, answer });
-      } catch (error) {
-        console.error("Error handling offer: ", error);
-      }
-    });
-
-    socketRef.current.on("webrtc-answer", async ({ from, answer }) => {
-      const pc = peerConnections.current[from];
-      if (!pc) return;
-      try {
-        await pc.setRemoteDescription(new RTCSessionDescription(answer));
-      } catch (error) {
-        console.error("Error handling answer: ", error);
-      }
-    });
-
-    socketRef.current.on("webrtc-ice-candidate", ({ from, candidate }) => {
-      const pc = peerConnections.current[from];
-      if (pc && candidate) {
-        pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(console.error);
-      }
-    });
-
-    socketRef.current.on("send-reaction", ({ from, reaction }) => {
-      showReaction(from, reaction);
-    });
-
-    navigator.mediaDevices
-      .getUserMedia({ video: true, audio: true })
-      .then((stream) => {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        if (!mounted) return;
         localStreamRef.current = stream;
         if (localVideoRef.current) localVideoRef.current.srcObject = stream;
-      })
-      .catch(() => {
-        alert("Could not access camera/mic. Please check permissions.");
+      } catch (err) {
+        console.error(err);
+        alert("Could not access camera/microphone. Check permissions and try again.");
+        return;
+      }
+
+      // 2) Connect socket and join call AFTER we have tracks
+      socketRef.current = io(SERVER_URL);
+
+      // Join the room
+      socketRef.current.emit("join-call", { roomId });
+
+      // Existing users (we are the newcomer -> create offers to each)
+      socketRef.current.on("all-users", async (users) => {
+        for (const userId of users) {
+          if (userId !== socketRef.current.id) {
+            await ensurePeerConnection(userId);
+            await makeOfferTo(userId);
+          }
+        }
       });
 
-    // Capture peerConnections.current here for cleanup to avoid stale ref warning
-    const peerConns = peerConnections.current;
+      // A user joins after us (we are the callee -> wait for their offer)
+      socketRef.current.on("user-joined", async (userId) => {
+        if (userId !== socketRef.current.id) {
+          await ensurePeerConnection(userId);
+          // DO NOT create an offer here; wait for their offer
+        }
+      });
 
+      // A user leaves -> clean up their PC and stream
+      socketRef.current.on("user-left", (userId) => {
+        cleanupPeer(userId);
+      });
+
+      // WebRTC signaling
+      socketRef.current.on("webrtc-offer", async ({ from, offer }) => {
+        try {
+          const pc = await ensurePeerConnection(from);
+          await pc.setRemoteDescription(new RTCSessionDescription(offer));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          socketRef.current.emit("webrtc-answer", { to: from, answer });
+        } catch (e) {
+          console.error("Error handling offer:", e);
+        }
+      });
+
+      socketRef.current.on("webrtc-answer", async ({ from, answer }) => {
+        const pc = peerConnections.current[from];
+        if (!pc) return;
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(answer));
+        } catch (e) {
+          console.error("Error handling answer:", e);
+        }
+      });
+
+      socketRef.current.on("webrtc-ice-candidate", async ({ from, candidate }) => {
+        const pc = peerConnections.current[from];
+        if (!pc || !candidate) return;
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch (e) {
+          console.error("ICE candidate error:", e);
+        }
+      });
+
+      // Reactions
+      socketRef.current.on("send-reaction", ({ from, reaction }) => {
+        bubbleReaction(from, reaction);
+      });
+    })();
+
+    // Cleanup on unmount
     return () => {
+      mounted = false;
+      try {
+        socketRef.current?.emit("leave-call", { roomId });
+      } catch {}
       socketRef.current?.disconnect();
-      Object.values(peerConns).forEach((pc) => pc.close());
-      localStreamRef.current?.getTracks().forEach((t) => t.stop());
-      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+
+      Object.values(peerConnections.current).forEach((pc) => pc.close());
+      peerConnections.current = {};
+
       setRemoteStreams({});
+      localStreamRef.current?.getTracks().forEach((t) => t.stop());
+      localStreamRef.current = null;
+      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
     };
-  }, [roomId]);
+  }, [roomId, navigate]);
 
-  const createPeerConnection = async (userId, isOfferer) => {
-    if (peerConnections.current[userId]) return;
+  // --- Helpers: WebRTC peer creation / negotiation ---
+  const ensurePeerConnection = async (peerId) => {
+    if (peerConnections.current[peerId]) return peerConnections.current[peerId];
 
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-    });
-    peerConnections.current[userId] = pc;
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 10 });
+    peerConnections.current[peerId] = pc;
 
+    // Add local tracks (camera OR screen) to the new connection
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => pc.addTrack(track, localStreamRef.current));
     }
 
-    const remoteStream = new MediaStream();
-    setRemoteStreams((prev) => ({ ...prev, [userId]: { stream: null, status: "connecting" } }));
-
+    // Remote media handling
     pc.ontrack = (event) => {
-      event.streams[0].getTracks().forEach((track) => remoteStream.addTrack(track));
-      setRemoteStreams((prev) => ({ ...prev, [userId]: { stream: remoteStream, status: "connected" } }));
+      const [stream] = event.streams;
+      setRemoteStreams((prev) => ({ ...prev, [peerId]: stream }));
     };
 
+    // ICE candidates
     pc.onicecandidate = (event) => {
       if (event.candidate) {
-        socketRef.current.emit("webrtc-ice-candidate", { to: userId, candidate: event.candidate });
+        socketRef.current?.emit("webrtc-ice-candidate", { to: peerId, candidate: event.candidate });
       }
     };
 
-    pc.onconnectionstatechange = () => {
-      if (["disconnected", "failed", "closed"].includes(pc.connectionState)) {
-        setRemoteStreams((prev) => {
-          const copy = { ...prev };
-          delete copy[userId];
-          return copy;
-        });
+    // Connection state
+    pc.onconnectionstatechange = async () => {
+      const st = pc.connectionState;
+      if (st === "failed") {
+        try {
+          const offer = await pc.createOffer({ iceRestart: true });
+          await pc.setLocalDescription(offer);
+          socketRef.current?.emit("webrtc-offer", { to: peerId, offer });
+        } catch (e) {
+          console.warn("ICE restart failed:", e);
+        }
+      }
+      if (st === "disconnected" || st === "closed") {
+        cleanupPeer(peerId);
       }
     };
 
-    if (isOfferer) {
-      try {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        socketRef.current.emit("webrtc-offer", { to: userId, offer });
-      } catch (err) {
-        console.error("Offer error:", err);
-      }
-    }
+    return pc;
   };
 
-  const replaceTrack = (newTrack) => {
+  const makeOfferTo = async (peerId) => {
+    const pc = await ensurePeerConnection(peerId);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    socketRef.current?.emit("webrtc-offer", { to: peerId, offer });
+  };
+
+  const cleanupPeer = (peerId) => {
+    const pc = peerConnections.current[peerId];
+    if (pc) {
+      try { pc.close(); } catch {}
+      delete peerConnections.current[peerId];
+    }
+    setRemoteStreams((prev) => {
+      const copy = { ...prev };
+      delete copy[peerId];
+      return copy;
+    });
+  };
+
+  // --- Media controls ---
+  const replaceTrackForAll = (newTrack) => {
     Object.values(peerConnections.current).forEach((pc) => {
-      const sender = pc.getSenders().find((s) => s.track?.kind === newTrack.kind);
+      const sender = pc.getSenders().find((s) => s.track && s.track.kind === newTrack.kind);
       sender?.replaceTrack(newTrack);
     });
   };
 
   const startScreenShare = async () => {
     if (isScreenSharing) return stopScreenShare();
-
     try {
-      const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
       screenStreamRef.current = screenStream;
       const screenTrack = screenStream.getVideoTracks()[0];
-      replaceTrack(screenTrack);
+      replaceTrackForAll(screenTrack);
       if (localVideoRef.current) localVideoRef.current.srcObject = screenStream;
       setIsScreenSharing(true);
       screenTrack.onended = stopScreenShare;
@@ -182,40 +229,48 @@ const VideoCall = () => {
   };
 
   const stopScreenShare = () => {
-    screenStreamRef.current?.getTracks().forEach((track) => track.stop());
-    const cameraTrack = localStreamRef.current?.getVideoTracks()[0];
-    replaceTrack(cameraTrack);
+    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    screenStreamRef.current = null;
+    const camTrack = localStreamRef.current?.getVideoTracks()[0];
+    if (camTrack) replaceTrackForAll(camTrack);
     if (localVideoRef.current) localVideoRef.current.srcObject = localStreamRef.current;
     setIsScreenSharing(false);
   };
 
   const toggleMic = () => {
-    localStreamRef.current?.getAudioTracks().forEach((track) => {
-      track.enabled = !track.enabled;
-      setMicOn(track.enabled);
-    });
+    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !t.enabled));
+    const enabled = localStreamRef.current?.getAudioTracks()?.[0]?.enabled ?? false;
+    setMicOn(enabled);
   };
 
   const toggleCamera = () => {
-    localStreamRef.current?.getVideoTracks().forEach((track) => {
-      track.enabled = !track.enabled;
-      setCameraOn(track.enabled);
-    });
+    localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = !t.enabled));
+    const enabled = localStreamRef.current?.getVideoTracks()?.[0]?.enabled ?? false;
+    setCameraOn(enabled);
   };
 
   const leaveCall = () => {
-    socketRef.current?.emit("leave-call", { roomId });
+    try {
+      socketRef.current?.emit("leave-call", { roomId });
+    } catch {}
     socketRef.current?.disconnect();
+
     Object.values(peerConnections.current).forEach((pc) => pc.close());
-    localStreamRef.current?.getTracks().forEach((t) => t.stop());
-    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    peerConnections.current = {};
     setRemoteStreams({});
+
+    localStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localStreamRef.current = null;
+    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    screenStreamRef.current = null;
+
     navigate("/");
   };
 
-  const showReaction = (userId, reaction) => {
+  // --- Reactions ---
+  const bubbleReaction = (_from, reaction) => {
     const id = reactionIdCounter.current++;
-    setReactions((prev) => [...prev, { id, userId, reaction }]);
+    setReactions((prev) => [...prev, { id, reaction }]);
     setTimeout(() => {
       setReactions((prev) => prev.filter((r) => r.id !== id));
     }, 2000);
@@ -223,22 +278,27 @@ const VideoCall = () => {
 
   const sendReaction = (reaction) => {
     socketRef.current?.emit("send-reaction", { roomId, reaction });
-    showReaction(socketRef.current.id, reaction);
+    bubbleReaction(socketRef.current?.id, reaction);
   };
 
-  const gridColumns = () => {
-    const count = Object.keys(remoteStreams).length + 1;
-    return count <= 1 ? 1 : count <= 4 ? 2 : 3;
-  };
+  // --- Layout helpers ---
+  const participantsCount = 1 + Object.keys(remoteStreams).length;
+  const gridTemplate = useMemo(() => {
+    // Simple auto-fit grid for N participants
+    return `repeat(auto-fit, minmax(260px, 1fr))`;
+  }, [participantsCount]);
 
   return (
-    <div className="premium-container">
-      <div className="header">
-        🎥 Room ID: <span>{roomId}</span>
+    <div className="video-call">
+      {/* Top bar */}
+      <div className="topbar">
+        <div className="room-pill">Room: {roomId}</div>
       </div>
 
-      <div className="video-grid" style={{ gridTemplateColumns: `repeat(${gridColumns()}, 1fr)` }}>
-        <div className="video-box glass">
+      {/* Grid */}
+      <div className="video-grid" style={{ gridTemplateColumns: gridTemplate }}>
+        {/* Local */}
+        <div className="video-box">
           <video
             ref={localVideoRef}
             autoPlay
@@ -246,15 +306,19 @@ const VideoCall = () => {
             playsInline
             className={`video-frame ${cameraOn ? "" : "off"}`}
           />
-          <div className="label">You</div>
+          <h4>You {isScreenSharing ? "(Screen)" : ""}</h4>
         </div>
-        {Object.entries(remoteStreams).map(([userId, { stream, status }]) => (
-          <div key={userId} className="video-box glass">
+
+        {/* Remotes */}
+        {Object.entries(remoteStreams).map(([peerId, stream], idx) => (
+          <div key={peerId} className="video-box">
             {stream ? (
               <video
                 autoPlay
                 playsInline
-                ref={(el) => el && (el.srcObject = stream)}
+                ref={(el) => {
+                  if (el && el.srcObject !== stream) el.srcObject = stream;
+                }}
                 className="video-frame"
               />
             ) : (
@@ -262,11 +326,12 @@ const VideoCall = () => {
                 <div className="loader" />
               </div>
             )}
-            <div className="label">{userId}</div>
+            <h4>User {idx + 1}</h4>
           </div>
         ))}
       </div>
 
+      {/* Reaction popups */}
       <div className="reaction-popups">
         {reactions.map(({ id, reaction }) => (
           <div key={id} className="reaction-bubble">
@@ -275,184 +340,32 @@ const VideoCall = () => {
         ))}
       </div>
 
+      {/* Controls (Meet-like) */}
       <div className="controls">
-        <button onClick={toggleMic}>{micOn ? "🎙️ Mute" : "🔇 Unmute"}</button>
-        <button onClick={toggleCamera}>{cameraOn ? "📷 Off" : "📷 On"}</button>
-        <button onClick={startScreenShare}>
-          {isScreenSharing ? "🛑 Stop Share" : "📺 Share Screen"}
+        <button className="control-btn" onClick={toggleMic} title={micOn ? "Mute" : "Unmute"}>
+          {micOn ? "🎙️" : "🔇"}
         </button>
-        <button onClick={leaveCall} className="leave">
-          ❌ Leave
+        <button className="control-btn" onClick={toggleCamera} title={cameraOn ? "Camera off" : "Camera on"}>
+          {cameraOn ? "📷" : "🚫"}
         </button>
-      </div>
+        <button className="control-btn" onClick={startScreenShare} title={isScreenSharing ? "Stop share" : "Share screen"}>
+          {isScreenSharing ? "🛑" : "📺"}
+        </button>
 
-      <div className="reactions">
+        <div className="control-sep" />
+
         {reactionsList.map((r) => (
-          <button key={r} onClick={() => sendReaction(r)}>
+          <button key={r} className="control-btn" onClick={() => sendReaction(r)} title={`Send ${r}`}>
             {r}
           </button>
         ))}
+
+        <div className="control-sep" />
+
+        <button className="control-btn end" onClick={leaveCall} title="Leave">
+          ❌
+        </button>
       </div>
-
-      <style>{`
-        * {
-          box-sizing: border-box;
-        }
-
-        .premium-container {
-          padding: 2rem;
-          background: linear-gradient(to right, #1e3c72, #2a5298);
-          min-height: 100vh;
-          font-family: 'Poppins', sans-serif;
-          color: white;
-        }
-
-        .header {
-          text-align: center;
-          font-size: 1.6rem;
-          margin-bottom: 2rem;
-        }
-
-        .video-grid {
-          display: grid;
-          gap: 1rem;
-        }
-
-        .video-box {
-          position: relative;
-          border-radius: 1rem;
-          overflow: hidden;
-        }
-
-        .glass {
-          background: rgba(255, 255, 255, 0.08);
-          box-shadow: 0 4px 30px rgba(0, 0, 0, 0.1);
-          backdrop-filter: blur(8px);
-          -webkit-backdrop-filter: blur(8px);
-        }
-
-        .video-frame {
-          width: 100%;
-          border-radius: 1rem;
-          object-fit: cover;
-        }
-
-        .off {
-          filter: grayscale(100%) brightness(50%);
-        }
-
-        .label {
-          position: absolute;
-          bottom: 10px;
-          left: 10px;
-          background: rgba(0,0,0,0.6);
-          padding: 4px 8px;
-          border-radius: 0.5rem;
-          font-size: 0.9rem;
-          user-select: none;
-        }
-
-        .video-placeholder {
-          height: 200px;
-          display: flex;
-          justify-content: center;
-          align-items: center;
-        }
-
-        .loader {
-          border: 5px solid rgba(255, 255, 255, 0.2);
-          border-top: 5px solid white;
-          border-radius: 50%;
-          width: 36px;
-          height: 36px;
-          animation: spin 1s linear infinite;
-        }
-
-        @keyframes spin {
-          0% { transform: rotate(0deg); }
-          100% { transform: rotate(360deg); }
-        }
-
-        .reaction-popups {
-          position: fixed;
-          top: 10%;
-          right: 5%;
-          display: flex;
-          flex-direction: column;
-          gap: 10px;
-          z-index: 1000;
-        }
-
-        .reaction-bubble {
-          background: rgba(255, 255, 255, 0.9);
-          color: black;
-          font-size: 1.8rem;
-          padding: 8px 14px;
-          border-radius: 30px;
-          animation: floatUp 2s forwards;
-          user-select: none;
-          box-shadow: 0 0 5px rgba(0,0,0,0.3);
-        }
-
-        @keyframes floatUp {
-          0% {
-            opacity: 1;
-            transform: translateY(0);
-          }
-          100% {
-            opacity: 0;
-            transform: translateY(-50px);
-          }
-        }
-
-        .controls {
-          margin-top: 1.5rem;
-          text-align: center;
-          display: flex;
-          justify-content: center;
-          gap: 1rem;
-          flex-wrap: wrap;
-        }
-
-        .controls button {
-          background: rgba(255, 255, 255, 0.2);
-          border: none;
-          padding: 0.6rem 1.4rem;
-          border-radius: 0.5rem;
-          color: white;
-          font-weight: 600;
-          cursor: pointer;
-          transition: background-color 0.2s ease-in-out;
-        }
-
-        .controls button:hover {
-          background: rgba(255, 255, 255, 0.4);
-        }
-
-        .controls button.leave {
-          background: #f44336;
-          color: white;
-        }
-
-        .reactions {
-          margin-top: 1rem;
-          text-align: center;
-        }
-
-        .reactions button {
-          font-size: 1.8rem;
-          margin: 0 0.25rem;
-          background: transparent;
-          border: none;
-          cursor: pointer;
-          user-select: none;
-          transition: transform 0.15s ease;
-        }
-
-        .reactions button:hover {
-          transform: scale(1.2);
-        }
-      `}</style>
     </div>
   );
 };
