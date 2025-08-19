@@ -7,7 +7,6 @@ import {
   useParams,
 } from 'react-router-dom';
 import axios from 'axios';
-
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
 import ChatPage from './pages/ChatPage';
